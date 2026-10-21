@@ -21,6 +21,7 @@
 	directory = /home/shijiegu/Documents/spyglass
 	directory = /home/jguidera/Src/jguides_2024
 	directory = /home/shijiegu/Documents/spyglass-export-docker
+	directory = /home/xulu/code/spyglass
 [filter "lfs"]
 	clean = git-lfs clean -- %f
 	smudge = git-lfs smudge -- %f

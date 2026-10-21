@@ -24,20 +24,36 @@
 #       generated) so `from spyglass import __version__` resolves under the
 #       pythonpath model -- otherwise it ImportErrors and breaks file insertion.
 #
-#   sg rm <name> [-f]
+#   sg rm <name> [-f] [--drop-edits] [--drop-commits]
 #       Remove the worktree and, ONLY for a --clone (editable) issue, its
 #       dedicated conda env. The shared env is never removed. Prompts unless -f.
+#       Local work preserves the worktree: `rm` refuses when the tree has
+#       uncommitted/untracked edits, and refuses when the branch holds commits
+#       absent from the upstream base. `-f` only skips the prompt; discarding
+#       work needs --drop-edits / --drop-commits, which name what is lost.
+#       Before a branch with unique commits is touched, its tip is tagged
+#       `tips/<branch>` so the commits stay reachable by name.
 #
 #   sg ls
 #       List worktrees with their resolved env, mode, and branch.
 #
 #   sg prune [--do]
-#       Clean up branches whose upstream work is done: for every local branch
-#       (except the base) that is EITHER missing its `me/<branch>` counterpart
-#       (you delete me/X on merge) OR already merged into the upstream branch,
-#       remove its worktree + dedicated env (via `sg rm`) and delete the local
-#       branch. Dry-run by default; pass `--do` (or `do`) to actually delete.
-#       A worktree opts out of the sweep with `SG_KEEP=1` in its `.sgdev`.
+#       Reclaim worktrees whose work is safely elsewhere. Dry-run by default;
+#       pass `--do` (or `do`) to remove. Branches are NEVER deleted -- the ref
+#       is a free, named handle on work the sweep just took off disk.
+#       A worktree is removed only with positive proof its commits exist off
+#       this machine -- contained in the upstream base, or pushed to
+#       `me/<branch>` with the local tip an ancestor of the fork's. Anything
+#       else is kept: uncommitted or untracked edits, an open PR, a stash entry
+#       naming the branch, being the base another branch tracks, commits that
+#       live only here, or `SG_KEEP=1` in its `.sgdev`.
+#       The ABSENCE of `me/<branch>` is not a merge signal -- a never-pushed
+#       branch is indistinguishable from a merged-and-deleted one, and
+#       conflating them destroyed worktrees and branches holding the only copy
+#       of their work. Nothing clears SG_KEEP, so the sweep reports when that
+#       flag is the only thing holding an otherwise-removable worktree.
+#       Refuses to run if open PRs cannot be queried: no PR state means no way
+#       to tell an in-review branch from a finished one.
 #
 # Config (environment variable overrides):
 #   SG_ROOT        git dir holding the worktrees   (default: ~/wrk/spyglass)
@@ -58,6 +74,7 @@ SG_RBRANCH="${SG_RBRANCH:-master}"
 SG_MEREMOTE="${SG_MEREMOTE:-me}"
 SG_SHARED_ENV="${SG_SHARED_ENV:-spyglass-dev}"
 SG_MASTER_ENV="${SG_MASTER_ENV:-spyglass}"
+SG_PRREPO="${SG_PRREPO:-LorenFrankLab/spyglass}"
 SG_TEMPLATE="${SG_TEMPLATE:-$SG_ROOT/.claude}"
 SG_CACHE="${SG_CACHE:-$SG_ROOT/.test_data}"
 
@@ -234,21 +251,117 @@ cmd_new() {
     [[ -n "$gf" ]] || echo "     Note      : no goal given; fill in ## GOALS in .claude/CLAUDE.md (or re-run with --goal-file)"
 }
 
+# True if the worktree has uncommitted or untracked edits.
+wt_is_dirty() {
+    [[ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]]
+}
+
+# Echo the number of commits on <branch> that are absent from the upstream
+# base. Non-zero means the base is not a copy of that work.
+unique_commits() {
+    "${GIT[@]}" rev-list --count \
+        "refs/remotes/$SG_REMOTE/$SG_RBRANCH..refs/heads/$1" 2>/dev/null \
+        || echo 0
+}
+
+# True if <branch>'s tip is contained in the fork's copy of that branch: the
+# work is pushed, so a fetch rebuilds it and nothing is lost by removal.
+# Requires presence AND containment -- a fork branch behind the local tip means
+# unpushed commits. The absence of $SG_MEREMOTE/<branch> proves nothing, which
+# is why it is never consulted here.
+pushed_to_fork() {
+    local br="$1" tip fsha
+    tip=$("${GIT[@]}" rev-parse --verify --quiet "refs/heads/$br") || return 1
+    fsha=$("${GIT[@]}" ls-remote --heads "$SG_MEREMOTE" "$br" 2>/dev/null \
+        | awk 'NR==1{print $1}')
+    [[ -n "$fsha" ]] || return 1
+    [[ "$fsha" == "$tip" ]] && return 0
+    "${GIT[@]}" cat-file -e "$fsha^{commit}" 2>/dev/null \
+        || "${GIT[@]}" fetch -q "$SG_MEREMOTE" \
+             "refs/heads/$br:refs/remotes/$SG_MEREMOTE/$br" 2>/dev/null \
+        || return 1
+    "${GIT[@]}" merge-base --is-ancestor "$tip" "$fsha" 2>/dev/null
+}
+
+# Write a recoverable snapshot of every ref before a sweep removes anything:
+# a bundle (restores into any clone) plus tips/<branch> tags (survive a later
+# `git branch -D`, so commits stay reachable by name instead of via fsck).
+snapshot_refs() {
+    local dir="$SG_ROOT/_recovery" stamp
+    stamp=$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$dir"
+    "${GIT[@]}" for-each-ref --format='%(refname:short) %(objectname)' \
+        refs/heads/ > "$dir/branch-tips-$stamp.txt"
+    "${GIT[@]}" bundle create "$dir/all-branches-$stamp.bundle" --all \
+        >/dev/null 2>&1
+    "${GIT[@]}" for-each-ref --format='%(refname:short)' refs/heads/ \
+        | while read -r br; do tag_tip "$br" >/dev/null; done
+    echo "==> snapshot: $dir/all-branches-$stamp.bundle + refs/tags/tips/*"
+}
+
+# Make <branch>'s tip reachable from a tag before anything deletes the branch.
+# `git branch -D` drops the ref and its reflog; a tag under refs/tips/ keeps
+# the commits alive and findable by name instead of only via `git fsck`.
+tag_tip() {
+    local sha
+    sha=$("${GIT[@]}" rev-parse --verify --quiet "refs/heads/$1") || return 0
+    "${GIT[@]}" tag -f "tips/$1" "$sha" >/dev/null 2>&1 \
+        && echo "    tagged tips/$1 -> ${sha:0:9} (recover: git branch $1 tips/$1)"
+}
+
 cmd_rm() {
-    local name="" force=0
+    local name="" force=0 drop_edits=0 drop_commits=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -f|--force) force=1; shift ;;
+            --drop-edits) drop_edits=1; shift ;;
+            --drop-commits) drop_commits=1; shift ;;
             -*) echo "Unknown option: $1" >&2; exit 1 ;;
             *) name="$1"; shift ;;
         esac
     done
-    [[ -n "$name" ]] || { echo "Usage: sg rm <name> [-f]" >&2; exit 1; }
+    [[ -n "$name" ]] || {
+        echo "Usage: sg rm <name> [-f] [--drop-edits] [--drop-commits]" >&2
+        exit 1
+    }
 
     local wt="$SG_ROOT/$name"
     local SG_ENV="" SG_MODE=""
     # shellcheck disable=SC1091
     [[ -f "$wt/.sgdev" ]] && source "$wt/.sgdev"
+
+    # Local work preserves the worktree. `-f` means "do not prompt"; it does
+    # NOT mean "destroy work" -- that needs the explicit --drop-* flag naming
+    # what is being thrown away. Removing a worktree with uncommitted edits is
+    # unrecoverable: those bytes exist nowhere else.
+    if wt_is_dirty "$wt" && [[ "$drop_edits" -ne 1 ]]; then
+        echo "Refusing to remove '$name': uncommitted or untracked edits." >&2
+        git -C "$wt" status --short >&2
+        echo "Commit/stash them, or pass --drop-edits to discard." >&2
+        exit 1
+    fi
+
+    local br n
+    br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
+    if [[ -n "$br" ]]; then
+        n=$(unique_commits "$br")
+        # Pushed to the fork counts as a copy: removal loses nothing a fetch
+        # cannot restore, even though a squash-merge leaves commits "ahead".
+        if [[ "$n" -gt 0 ]] && pushed_to_fork "$br"; then
+            echo "Branch '$br' is pushed to $SG_MEREMOTE/$br (recoverable)"
+            n=0
+        fi
+        if [[ "$n" -gt 0 && "$drop_commits" -ne 1 ]]; then
+            echo "Refusing to remove '$name': branch '$br' has $n commit(s)" \
+                 "not in $SG_REMOTE/$SG_RBRANCH." >&2
+            "${GIT[@]}" log --oneline -5 \
+                "refs/remotes/$SG_REMOTE/$SG_RBRANCH..refs/heads/$br" >&2
+            echo "A squash-merged branch looks identical to unmerged work" \
+                 "here; confirm upstream, then pass --drop-commits." >&2
+            exit 1
+        fi
+        [[ "$n" -gt 0 ]] && tag_tip "$br"
+    fi
 
     local drop_env=0
     echo "Will remove worktree : $wt"
@@ -267,8 +380,8 @@ cmd_rm() {
     local fflag=()
     [[ "$force" -eq 1 ]] && fflag=(--force)
     "${GIT[@]}" worktree remove "${fflag[@]}" "$wt"
-    [[ "$drop_env" -eq 1 ]] && conda env remove -y -n "$SG_ENV"
-    echo "Removed."
+    # [[ "$drop_env" -eq 1 ]] && conda env remove -y -n "$SG_ENV"
+    # echo "Removed."
 }
 
 cmd_ls() {
@@ -288,20 +401,6 @@ cmd_ls() {
         done
 }
 
-# Print the worktree path checked out on a given local branch, or nothing.
-worktree_for_branch() {
-    "${GIT[@]}" worktree list --porcelain | awk -v b="refs/heads/$1" '
-        /^worktree /{w=$2} /^branch /{ if ($2 == b) print w }'
-}
-
-# True if <branch> is fully contained in the upstream branch (already merged).
-# Note: misses squash/rebase merges (commits differ); that case is covered by
-# the complementary "no me/<branch> on the fork" name-correspondence signal.
-is_merged_upstream() {
-    "${GIT[@]}" merge-base --is-ancestor \
-        "refs/heads/$1" "refs/remotes/$SG_REMOTE/$SG_RBRANCH" 2>/dev/null
-}
-
 cmd_prune() {
     local do_it=0
     while [[ $# -gt 0 ]]; do
@@ -312,70 +411,107 @@ cmd_prune() {
         esac
     done
 
-    echo "==> Fetching $SG_REMOTE; querying $SG_MEREMOTE branches"
+    echo "==> Fetching $SG_REMOTE"
     "${GIT[@]}" fetch "$SG_REMOTE" --quiet || true
 
-    # Name correspondence: a local branch whose name has no live counterpart on
-    # the $SG_MEREMOTE fork has been deleted there -> merged. Query the fork
-    # directly (ls-remote) rather than local tracking refs, so this is correct
-    # even with no fetch refspec / no `-u` upstream config on the branch.
-    local me_heads have_me=1
-    me_heads=$("${GIT[@]}" ls-remote --heads "$SG_MEREMOTE" 2>/dev/null \
-        | awk '{ sub(/^.*refs\/heads\//, ""); print }')
-    if [[ -z "$me_heads" ]]; then
-        have_me=0
-        echo "!! Could not list '$SG_MEREMOTE' branches (unreachable or empty);" \
-             "falling back to merged-into-$SG_REMOTE/$SG_RBRANCH only" >&2
+    # Fail closed: without PR state we cannot tell an in-review branch from a
+    # finished one, and guessing is what cost a week of work.
+    local open_prs
+    if ! open_prs=$(gh pr list --repo "$SG_PRREPO" --state open --limit 200 \
+            --json headRefName --jq '.[].headRefName' 2>/dev/null); then
+        echo "!! Could not query open PRs on $SG_PRREPO; refusing to sweep." >&2
+        echo "   Fix gh auth, or remove a worktree by name with 'sg rm'." >&2
+        exit 1
     fi
 
-    local found=0 branch reason wt
-    while read -r branch; do
-        [[ "$branch" == "$SG_BASE" ]] && continue
+    # Stash entries name their branch ("WIP on <br>:" / "On <br>:"). Read the
+    # reflog: `stash list` needs a work tree and returns empty from the bare
+    # root, which would silently drop this guard.
+    local stashed
+    stashed=$("${GIT[@]}" reflog refs/stash --format='%gs' 2>/dev/null \
+        | sed -n 's/^\(WIP on\|On\) \([^:]*\):.*/\2/p' | sort -u)
 
-        reason=""
-        if [[ "$have_me" -eq 1 ]] && ! awk -v b="$branch" \
-                'BEGIN{f=1} $0==b{f=0} END{exit f}' <<<"$me_heads"; then
-            reason="no $SG_MEREMOTE/$branch (merged & deleted)"
-        elif is_merged_upstream "$branch"; then
-            reason="merged into $SG_REMOTE/$SG_RBRANCH"
+    [[ "$do_it" -eq 1 ]] && snapshot_refs
+
+    # Sweep the worktree axis, not the branch axis: a detached worktree has no
+    # branch to iterate and would otherwise be invisible to this sweep.
+    local found=0
+    while read -r wt; do
+        local name br sha v deps
+        name=$(basename "$wt")
+        [[ "$wt" == "$SG_ROOT" || "$name" == "$SG_BASE" ]] && continue
+        # Agent sessions register scratch worktrees outside the root; theirs.
+        [[ "$wt" == "$SG_ROOT"/* ]] || continue
+
+        br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
+        sha=$(git -C "$wt" rev-parse HEAD)
+
+        # SG_KEEP is recorded, not returned yet: it must not mask the real
+        # reason a worktree is kept. Nothing ever clears the flag, so report
+        # when it is the ONLY thing protecting an otherwise-removable tree.
+        local keep=0
+        [[ -f "$wt/.sgdev" ]] \
+            && [[ "$(sed -n 's/^SG_KEEP=//p' "$wt/.sgdev")" == "1" ]] && keep=1
+
+        # Local work preserves the worktree. Uncommitted bytes -- tracked or
+        # untracked -- exist nowhere else and cannot be recovered.
+        if wt_is_dirty "$wt"; then
+            echo "keep   $name  (uncommitted edits)"
+            continue
+        fi
+        if [[ -n "$br" ]]; then
+            if grep -qx "$br" <<<"$open_prs"; then
+                echo "keep   $name  (open PR for '$br')"; continue
+            fi
+            if grep -qx "$br" <<<"$stashed"; then
+                echo "keep   $name  (stash entry on '$br')"; continue
+            fi
+            # A branch others track is a PR base; it must stay checked out.
+            deps=$("${GIT[@]}" for-each-ref \
+                --format='%(refname:short) %(upstream:short)' refs/heads/ \
+                | awk -v b="$SG_REMOTE/$br" '$2 == b {print $1}' | tr '\n' ' ')
+            if [[ -n "$deps" ]]; then
+                echo "keep   $name  (base of: $deps)"; continue
+            fi
+        fi
+
+        # Removal needs positive proof the commits exist off this machine.
+        local why=""
+        if "${GIT[@]}" merge-base --is-ancestor "$sha" \
+                "refs/remotes/$SG_REMOTE/$SG_RBRANCH" 2>/dev/null; then
+            why="merged into $SG_REMOTE/$SG_RBRANCH"
+        elif [[ -n "$br" ]] && pushed_to_fork "$br"; then
+            why="pushed to $SG_MEREMOTE/$br"
         else
+            echo "keep   $name  ($("${GIT[@]}" rev-list --count \
+                "refs/remotes/$SG_REMOTE/$SG_RBRANCH..$sha") commits only here)"
             continue
         fi
 
-        wt=$(worktree_for_branch "$branch")
-
-        # Per-worktree opt-out: a `.sgdev` carrying `SG_KEEP=1` is never pruned,
-        # even when its upstream work looks done. Read with sed (not source) so
-        # the keep-check never runs arbitrary code; matches `cmd_ls` above.
-        if [[ -n "$wt" && -f "$wt/.sgdev" ]] \
-                && [[ "$(sed -n 's/^SG_KEEP=//p' "$wt/.sgdev")" == "1" ]]; then
-            echo "keeping '$branch'  (SG_KEEP set in .sgdev; $reason)"
+        if [[ "$keep" -eq 1 ]]; then
+            echo "keep   $name  (SG_KEEP=1; stale -- $why, safe to clear)"
             continue
         fi
 
         found=1
         if [[ "$do_it" -ne 1 ]]; then
-            if [[ -n "$wt" ]]; then
-                echo "would prune worktree '$(basename "$wt")'" \
-                     "+ branch '$branch'  ($reason)"
-            else
-                echo "would delete branch '$branch'  ($reason)"
-            fi
+            echo "would remove $name  ($why, $(du -sh "$wt" | cut -f1))"
             continue
         fi
+        echo "==> Pruning worktree '$name'  ($why)"
+        # Branches are never deleted here: the ref is a free, named handle on
+        # work this sweep just took off disk. Delete them deliberately, by
+        # name, once you are sure.
+        cmd_rm "$name" -f --drop-commits
+    done < <("${GIT[@]}" worktree list --porcelain | awk '/^worktree /{print $2}')
 
-        echo "==> Pruning '$branch'  ($reason)"
-        [[ -n "$wt" ]] && cmd_rm "$(basename "$wt")" -f
-        if "${GIT[@]}" branch -D "$branch" >/dev/null 2>&1; then
-            echo "    deleted local branch '$branch'"
-        fi
-    done < <("${GIT[@]}" branch --format='%(refname:short)')
-
+    "${GIT[@]}" worktree prune
     [[ "$found" -eq 0 ]] && echo "Nothing to prune."
     [[ "$found" -eq 1 && "$do_it" -ne 1 ]] \
-        && echo "(dry run -- re-run 'sg prune --do' to delete)"
+        && echo "(dry run -- re-run 'sg prune --do' to remove)"
     return 0
 }
+
 
 # Dispatch only when executed, not when sourced (sourcing exposes the
 # functions for testing/reuse without running a subcommand).

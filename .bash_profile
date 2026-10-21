@@ -137,8 +137,16 @@ ipy() { ${HOME}/miniconda3/envs/"$1"/bin/python -m IPython --no-autoindent; }
 spellcheck() { cspell check "$1" --color | less -r; }
 jupythis() { jupytext --to py notebooks/*"$1"*ipynb ; mv notebooks/*py notebooks/py_scripts; }
 loadenv() { export $(grep -v '^#' "${1:-.env}" | xargs); }
-scpdown() { scp -i $HOME/.ssh/ucsf -P ${UCSF_SSH_PORT} cbroz@virga-05.cin.ucsf.edu:~/wrk/spyglass/"$1" ~/wrk/spyglass/"$1"; }
-scpup() { scp -i $HOME/.ssh/ucsf -P ${UCSF_SSH_PORT} ~/wrk/spyglass/"$1" cbroz@virga-05.cin.ucsf.edu:~/wrk/spyglass/"$1"; }
+# Paths are relative to both roots, so one list mirrors the tree either way.
+# One ssh connection for the whole list; missing parent dirs are created.
+_sgsync() { # $1 src root, $2 dst root, rest: paths relative to both
+  local src=$1 dst=$2; shift 2
+  [[ $# -gt 0 ]] || { echo "usage: scpdown|scpup <path>..." >&2; return 1; }
+  printf '%s\n' "$@" | rsync -av --files-from=- \
+    -e "ssh -i $HOME/.ssh/ucsf -p ${UCSF_SSH_PORT}" "$src" "$dst"
+}
+scpdown() { _sgsync cbroz@virga-05.cin.ucsf.edu:wrk/spyglass/ ~/wrk/spyglass/ "$@"; }
+scpup() { _sgsync ~/wrk/spyglass/ cbroz@virga-05.cin.ucsf.edu:wrk/spyglass/ "$@"; }
 killbyname() { killall -s 9 "$1"; }
 lt_git_ignore() {
   ignored=$(git ls-files --others --ignored --exclude-standard)
