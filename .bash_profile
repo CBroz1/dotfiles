@@ -142,8 +142,8 @@ loadenv() { export $(grep -v '^#' "${1:-.env}" | xargs); }
 _sgsync() { # $1 src root, $2 dst root, rest: paths relative to both
   local src=$1 dst=$2; shift 2
   [[ $# -gt 0 ]] || { echo "usage: scpdown|scpup <path>..." >&2; return 1; }
-  printf '%s\n' "$@" | rsync -av --files-from=- \
-    -e "ssh -i $HOME/.ssh/ucsf -p ${UCSF_SSH_PORT}" "$src" "$dst"
+  printf '%s\n' "$@" | rsync -avr --files-from=- \
+    -e "ssh -o PermitLocalCommand=no -i $HOME/.ssh/ucsf -p ${UCSF_SSH_PORT}" "$src" "$dst"
 }
 scpdown() { _sgsync cbroz@virga-05.cin.ucsf.edu:wrk/spyglass/ ~/wrk/spyglass/ "$@"; }
 scpup() { _sgsync ~/wrk/spyglass/ cbroz@virga-05.cin.ucsf.edu:wrk/spyglass/ "$@"; }
@@ -284,3 +284,4 @@ fi
 GPG_TTY=`tty`
 export GPG_TTY
 # . "$HOME/.cargo/env"
+. "/home/cb/.deno/env"

@@ -27,8 +27,8 @@
 # So, for example:
 #
 #     MusicDir = /music/${USER:-public}
-    Fastdir1 = ${HOME}/Music/brain
-    Fastdir2 = ${HOME}/Music/mood
+#     Fastdir1 = ${MusicDir}/mp3/rock
+#     Fastdir2 = ${MusicDir}/mp3/electronic
 #     Fastdir3 = ${MusicDir}/mp3/rap
 #     Fastdir4 = ${MusicDir}/mp3/etc
 #
@@ -71,7 +71,7 @@
 #
 # Example:    MusicDir = "/home/joe/music"
 #
-#MusicDir =
+MusicDir = ${HOME}/Documents/HMD/Music
 
 # Start in the music directory by default?  If set to 'no', start
 # in the directory being viewed when the was client last active or,
@@ -311,9 +311,9 @@ Theme = alldefault
 #             Fastdir3 = /mp3/rap
 #             Fastdir4 = /mp3/etc
 #
-#Fastdir1 =
-#Fastdir2 =
-#Fastdir3 =
+Fastdir1 = ${HOME}/Documents/HMD/Music
+Fastdir2 = ${HOME}/Documents/HMD/Music/amb/brain
+Fastdir3 = ${HOME}/Documents/HMD/Music/mind
 #Fastdir4 =
 #Fastdir5 =
 #Fastdir6 =
